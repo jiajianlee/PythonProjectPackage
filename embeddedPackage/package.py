@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import pathlib
 import subprocess
@@ -69,6 +70,24 @@ def GetAllPackages(uv_packageList:list[dict],packageName:str,package_name_source
             # package_name_sourceList.extend(dependList)
     return package_name_sourceList
         
+def _cleanup_nuitka_outputs(packagePath: Path):
+    """清理 nuitka 失败时残留的产物（.pyd/.build 等），防止和新复制的 .py 冲突"""
+    if not packagePath.exists():
+        return
+    for item in list(packagePath.iterdir()):
+        if item.is_file() and item.suffix.lower() == ".pyd":
+            try:
+                item.unlink()
+                print(f"   🧹 清理残留文件: {item.name}")
+            except Exception as e:
+                print(f"   ⚠️ 清理 {item.name} 失败: {e}")
+        elif item.is_dir() and (item.name.endswith(".build") or item.name == ".build"):
+            try:
+                shutil.rmtree(item)
+                print(f"   🧹 清理残留目录: {item.name}")
+            except Exception as e:
+                print(f"   ⚠️ 清理 {item.name} 失败: {e}")    
+    
     
     
 
@@ -104,7 +123,10 @@ def CreatPackageFolder():
     if projectModuleName is None:
         print(f"没有找到{PROJECT_PATH}下总模块的名称,请在总模块文件夹下添加__init__.py文件")
         return
-
+    # 强制 Python 使用 UTF-8 模式
+    os.environ["PYTHONUTF8"] = "1"
+    # 可选：同时设置 IO 编码
+    os.environ["PYTHONIOENCODING"] = "utf-8"
     #复制文件    
     #将文件用nuitka 转换成.pyd格式
     command=['uv','run','python','-m',"nuitka",
@@ -124,6 +146,29 @@ def CreatPackageFolder():
             text=True,
             check=False,               # 自己判断 returncode，不抛异常
         )
+    # =============== 根据 nuitka 结果选择打包或复制策略 ===============
+    if result.returncode == 0:
+        print("✅ 项目文件已通过 nuitka 打包成 .pyd")
+    else:
+        print(f"⚠️ nuitka 打包失败 (returncode={result.returncode})，降级为【源文件复制】模式")
+        # 清理可能的残留（.pyd 会优先于 .py 加载，必须清掉）
+        _cleanup_nuitka_outputs(packagePath)
+
+        # 复制源文件，保持与 PROJECT_PATH 相同的相对路径
+        # 例如 PROJECT_PATH = "src" -> packagePath/src/...
+        # 这样 PyStand 的 .pth 中写的 PROJECT_PATH 才能正确找到入口
+        sourcePath = rootPath.joinpath(PROJECT_PATH)
+        targetPath = packagePath.joinpath(PROJECT_PATH)
+        try:
+            if targetPath.exists():
+                shutil.rmtree(targetPath)
+            shutil.copytree(sourcePath, targetPath)
+            print(f"✅ 已复制源文件: {sourcePath} -> {targetPath}")
+        except Exception as e:
+            print(f"❌ 复制源文件失败: {e}")
+            return
+    # ================================================================
+    
     print("✅项目文件已打包")    
     #复制python嵌入式解释器
     shutil.copytree(Path(PYTHON_EMBEDDED_PAKAGE_PATH), runtimePath, dirs_exist_ok=True)
